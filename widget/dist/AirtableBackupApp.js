@@ -155,14 +155,14 @@ function AirtableBackupApp(_) {
     };
   }, [baseId]);
   useEffect(() => {
-    if (!tableId) {
+    if (!tableId || !baseId) {
       setRecords([]);
       setTotal(0);
       return;
     }
     let live = true;
     setRecLoading(true);
-    getJson(`/records?${qs({ table_id: tableId, q: qApplied, include_deleted: showDeleted, limit: PAGE, offset })}`).then((d) => {
+    getJson(`/records?${qs({ base_id: baseId, table_id: tableId, q: qApplied, include_deleted: showDeleted, limit: PAGE, offset })}`).then((d) => {
       if (!live) return;
       setRecords(d.records || []);
       setTotal(d.total || 0);
@@ -170,7 +170,7 @@ function AirtableBackupApp(_) {
     return () => {
       live = false;
     };
-  }, [tableId, qApplied, showDeleted, offset]);
+  }, [baseId, tableId, qApplied, showDeleted, offset]);
   useEffect(() => {
     if (!drawer) {
       setDetail(null);
@@ -279,7 +279,13 @@ function AirtableBackupApp(_) {
           /* @__PURE__ */ jsxs(
             "button",
             {
-              onClick: () => setBaseId(b.base_id),
+              onClick: () => {
+                if (b.base_id !== baseId) {
+                  setTableId(null);
+                  setTables([]);
+                  setBaseId(b.base_id);
+                }
+              },
               style: {
                 width: "100%",
                 textAlign: "left",
@@ -360,7 +366,7 @@ function AirtableBackupApp(_) {
               {
                 style: btn,
                 disabled: busy === "csv",
-                onClick: () => doDownload("csv", `/export/table?${qs({ table_id: table.table_id, format: "csv", include_deleted: showDeleted })}`, `${table.name}.csv`),
+                onClick: () => doDownload("csv", `/export/table?${qs({ base_id: baseId, table_id: table.table_id, format: "csv", include_deleted: showDeleted })}`, `${table.name}.csv`),
                 children: busy === "csv" ? "Exporting\u2026" : "Export CSV"
               }
             ),
@@ -369,7 +375,7 @@ function AirtableBackupApp(_) {
               {
                 style: btn,
                 disabled: busy === "json",
-                onClick: () => doDownload("json", `/export/table?${qs({ table_id: table.table_id, format: "json", include_deleted: showDeleted })}`, `${table.name}.json`),
+                onClick: () => doDownload("json", `/export/table?${qs({ base_id: baseId, table_id: table.table_id, format: "json", include_deleted: showDeleted })}`, `${table.name}.json`),
                 children: busy === "json" ? "Exporting\u2026" : "Export JSON"
               }
             )
@@ -428,7 +434,7 @@ function AirtableBackupApp(_) {
             records.map((r) => /* @__PURE__ */ jsxs(
               "tr",
               {
-                onClick: () => setDrawer({ table_id: table.table_id, record_id: r.record_id }),
+                onClick: () => setDrawer({ base_id: baseId, table_id: table.table_id, record_id: r.record_id }),
                 style: { cursor: "pointer", borderBottom: `1px solid ${C.border}`, opacity: r.deleted_at ? 0.55 : 1 },
                 onMouseEnter: (e) => e.currentTarget.style.background = C.muted,
                 onMouseLeave: (e) => e.currentTarget.style.background = "transparent",
@@ -470,7 +476,7 @@ function AirtableBackupApp(_) {
       changes.length === 0 ? /* @__PURE__ */ jsx("div", { style: { color: C.mutedFg, fontSize: 12 }, children: "No changes recorded yet. The first backup of each table is a baseline; later syncs record creates, edits and deletes." }) : /* @__PURE__ */ jsx("div", { style: { display: "flex", flexDirection: "column" }, children: changes.map((c) => /* @__PURE__ */ jsxs(
         "button",
         {
-          onClick: () => setDrawer({ table_id: c.table_id, record_id: c.record_id }),
+          onClick: () => setDrawer({ base_id: c.base_id, table_id: c.table_id, record_id: c.record_id }),
           style: { display: "flex", gap: 10, alignItems: "center", padding: "6px 4px", border: "none", borderBottom: `1px solid ${C.border}`, background: "transparent", color: C.fg, cursor: "pointer", textAlign: "left", fontSize: 12 },
           children: [
             /* @__PURE__ */ jsx("span", { style: { ...pill(STATUS[c.change_type] || "220 9% 46%"), minWidth: 62, textAlign: "center" }, children: c.change_type }),
@@ -551,7 +557,7 @@ function RecordDrawer({ detail, onClose, busy, onDownload }) {
               {
                 style: btn,
                 disabled: busy === a.attachment_id,
-                onClick: () => onDownload(a.attachment_id, `/attachments/${encodeURIComponent(a.attachment_id)}`, a.filename || a.attachment_id),
+                onClick: () => onDownload(a.attachment_id, `/attachments/${encodeURIComponent(detail.table.base_id)}/${encodeURIComponent(a.attachment_id)}`, a.filename || a.attachment_id),
                 children: busy === a.attachment_id ? "\u2026" : "Download"
               }
             ) : /* @__PURE__ */ jsx("span", { style: pill(a.status === "failed" ? STATUS.deleted : "220 9% 46%"), title: a.error || void 0, children: a.status.replace("_", " ") })

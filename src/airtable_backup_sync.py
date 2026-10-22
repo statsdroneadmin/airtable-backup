@@ -231,7 +231,8 @@ class AirtableBackupSync(BaseSyncScript):
                 self._error(base, table, e)
                 with get_pg_conn() as conn:
                     cur = conn.cursor()
-                    cur.execute("UPDATE atb_tables SET last_error=%s WHERE table_id=%s", (str(e)[:1000], table["id"]))
+                    cur.execute("UPDATE atb_tables SET last_error=%s WHERE base_id=%s AND table_id=%s",
+                                (str(e)[:1000], base_id, table["id"]))
                     conn.commit()
         with get_pg_conn() as conn:
             cur = conn.cursor()
@@ -258,8 +259,8 @@ class AirtableBackupSync(BaseSyncScript):
                     """INSERT INTO atb_tables (table_id, base_id, name, description, primary_field_id,
                                                fields, views, schema_hash, position)
                        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s)
-                       ON CONFLICT (table_id) DO UPDATE SET
-                         base_id=EXCLUDED.base_id, name=EXCLUDED.name, description=EXCLUDED.description,
+                       ON CONFLICT (base_id, table_id) DO UPDATE SET
+                         name=EXCLUDED.name, description=EXCLUDED.description,
                          primary_field_id=EXCLUDED.primary_field_id, fields=EXCLUDED.fields,
                          views=EXCLUDED.views, schema_hash=EXCLUDED.schema_hash,
                          position=EXCLUDED.position, last_seen_at=now(), deleted_at=NULL""",
@@ -279,7 +280,8 @@ class AirtableBackupSync(BaseSyncScript):
         table_id = table["id"]
         with get_pg_conn() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT baseline_complete FROM atb_tables WHERE table_id=%s", (table_id,))
+            cur.execute("SELECT baseline_complete FROM atb_tables WHERE base_id=%s AND table_id=%s",
+                        (base_id, table_id))
             row = cur.fetchone()
         log_changes = bool(row and row[0])
         att_fields = fmt.attachment_field_ids(table.get("fields") or [])
@@ -313,10 +315,10 @@ class AirtableBackupSync(BaseSyncScript):
             cur = conn.cursor()
             cur.execute(
                 """UPDATE atb_records SET deleted_at=now(), last_changed_at=now()
-                   WHERE table_id=%s AND deleted_at IS NULL
+                   WHERE base_id=%s AND table_id=%s AND deleted_at IS NULL
                      AND last_seen_run_id IS DISTINCT FROM %s
                    RETURNING record_id""",
-                (table_id, self.atb_run_id),
+                (base_id, table_id, self.atb_run_id),
             )
             gone = [r[0] for r in cur.fetchall()]
             if gone and log_changes:
@@ -328,8 +330,8 @@ class AirtableBackupSync(BaseSyncScript):
             self.stats["deleted"] += len(gone) if log_changes else 0
             cur.execute(
                 """UPDATE atb_tables SET baseline_complete=true, last_synced_at=now(), last_error=NULL
-                   WHERE table_id=%s""",
-                (table_id,),
+                   WHERE base_id=%s AND table_id=%s""",
+                (base_id, table_id),
             )
             conn.commit()
 
@@ -343,8 +345,8 @@ class AirtableBackupSync(BaseSyncScript):
             cur = conn.cursor()
             cur.execute(
                 """SELECT record_id, content_hash, fields, deleted_at IS NOT NULL, comment_count
-                   FROM atb_records WHERE table_id=%s AND record_id = ANY(%s)""",
-                (table_id, ids),
+                   FROM atb_records WHERE base_id=%s AND table_id=%s AND record_id = ANY(%s)""",
+                (base_id, table_id, ids),
             )
             existing = {r[0]: r for r in cur.fetchall()}
             unchanged: list[str] = []
@@ -379,8 +381,8 @@ class AirtableBackupSync(BaseSyncScript):
                         """UPDATE atb_records SET fields=%s::jsonb, content_hash=%s, comment_count=%s,
                                   created_time=COALESCE(%s, created_time), last_changed_at=now(),
                                   last_seen_at=now(), last_seen_run_id=%s, deleted_at=NULL
-                           WHERE table_id=%s AND record_id=%s""",
-                        (_j(fields), h, cc, rec.get("createdTime"), self.atb_run_id, table_id, rid),
+                           WHERE base_id=%s AND table_id=%s AND record_id=%s""",
+                        (_j(fields), h, cc, rec.get("createdTime"), self.atb_run_id, base_id, table_id, rid),
                     )
                     kind = "restored" if was_deleted else "updated"
                     if log_changes or was_deleted:
@@ -389,8 +391,8 @@ class AirtableBackupSync(BaseSyncScript):
                 elif cc != prev_cc:
                     cur.execute(
                         """UPDATE atb_records SET comment_count=%s, last_seen_at=now(), last_seen_run_id=%s
-                           WHERE table_id=%s AND record_id=%s""",
-                        (cc, self.atb_run_id, table_id, rid),
+                           WHERE base_id=%s AND table_id=%s AND record_id=%s""",
+                        (cc, self.atb_run_id, base_id, table_id, rid),
                     )
                 else:
                     unchanged.append(rid)
@@ -398,8 +400,8 @@ class AirtableBackupSync(BaseSyncScript):
             if unchanged:
                 cur.execute(
                     """UPDATE atb_records SET last_seen_at=now(), last_seen_run_id=%s
-                       WHERE table_id=%s AND record_id = ANY(%s)""",
-                    (self.atb_run_id, table_id, unchanged),
+                       WHERE base_id=%s AND table_id=%s AND record_id = ANY(%s)""",
+                    (self.atb_run_id, base_id, table_id, unchanged),
                 )
             conn.commit()
         return comment_targets
@@ -429,8 +431,8 @@ class AirtableBackupSync(BaseSyncScript):
         with get_pg_conn() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT attachment_id, status FROM atb_attachments WHERE attachment_id = ANY(%s)",
-                ([a["id"] for a, _, _ in found],),
+                "SELECT attachment_id, status FROM atb_attachments WHERE base_id=%s AND attachment_id = ANY(%s)",
+                (base_id, [a["id"] for a, _, _ in found]),
             )
             status = dict(cur.fetchall())
             for att, rid, fid in found:
@@ -439,7 +441,7 @@ class AirtableBackupSync(BaseSyncScript):
                         """INSERT INTO atb_attachments (attachment_id, base_id, table_id, record_id, field_id,
                                                         filename, content_type, size_bytes, width, height, status)
                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                           ON CONFLICT (attachment_id) DO NOTHING""",
+                           ON CONFLICT (base_id, attachment_id) DO NOTHING""",
                         (att["id"], base_id, table_id, rid, fid, att.get("filename"), att.get("type"),
                          att.get("size"), att.get("width"), att.get("height"),
                          "pending" if self.cfg["download_attachments"] else "disabled"),
@@ -454,24 +456,24 @@ class AirtableBackupSync(BaseSyncScript):
                 continue
             declared = att.get("size")
             if isinstance(declared, (int, float)) and declared > limit:
-                self._set_attachment(att["id"], "too_large", error=f"{int(declared)} bytes > limit {limit}")
+                self._set_attachment(base_id, att["id"], "too_large", error=f"{int(declared)} bytes > limit {limit}")
                 self.stats["attachments_too_large"] += 1
                 continue
             try:
                 data, ctype, digest = self.client.download(att["url"], limit)
             except AirtableError as e:
                 kind = "too_large" if e.status == 413 else "failed"
-                self._set_attachment(att["id"], kind, error=str(e)[:500])
+                self._set_attachment(base_id, att["id"], kind, error=str(e)[:500])
                 self.stats["attachments_too_large" if kind == "too_large" else "attachments_failed"] += 1
                 continue
-            self._set_attachment(att["id"], "stored", data=data, sha=digest,
+            self._set_attachment(base_id, att["id"], "stored", data=data, sha=digest,
                                  ctype=att.get("type") or ctype)
             status[att["id"]] = "stored"
             self.stats["attachments_downloaded"] += 1
             self.stats["attachment_bytes"] += len(data)
             self._beat(phase="attachments")
 
-    def _set_attachment(self, attachment_id: str, status: str, *, data: bytes | None = None,
+    def _set_attachment(self, base_id: str, attachment_id: str, status: str, *, data: bytes | None = None,
                         sha: str | None = None, ctype: str | None = None, error: str | None = None) -> None:
         with get_pg_conn() as conn:
             cur = conn.cursor()
@@ -479,12 +481,12 @@ class AirtableBackupSync(BaseSyncScript):
                 cur.execute(
                     """UPDATE atb_attachments SET status='stored', content=%s, sha256=%s, size_bytes=%s,
                               content_type=COALESCE(%s, content_type), downloaded_at=now(), error=NULL
-                       WHERE attachment_id=%s""",
-                    (_binary(data or b""), sha, len(data or b""), ctype, attachment_id),
+                       WHERE base_id=%s AND attachment_id=%s""",
+                    (_binary(data or b""), sha, len(data or b""), ctype, base_id, attachment_id),
                 )
             else:
-                cur.execute("UPDATE atb_attachments SET status=%s, error=%s WHERE attachment_id=%s",
-                            (status, error, attachment_id))
+                cur.execute("UPDATE atb_attachments SET status=%s, error=%s WHERE base_id=%s AND attachment_id=%s",
+                            (status, error, base_id, attachment_id))
             conn.commit()
 
     # ── comments ─────────────────────────────────────────────────────────────
@@ -503,7 +505,7 @@ class AirtableBackupSync(BaseSyncScript):
                     """INSERT INTO atb_comments (comment_id, base_id, table_id, record_id, parent_comment_id,
                                                  author, text, created_time, last_updated_time, raw)
                        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb)
-                       ON CONFLICT (comment_id) DO UPDATE SET
+                       ON CONFLICT (base_id, comment_id) DO UPDATE SET
                          text=EXCLUDED.text, last_updated_time=EXCLUDED.last_updated_time,
                          author=EXCLUDED.author, raw=EXCLUDED.raw, last_seen_at=now(), deleted_at=NULL""",
                     (c["id"], base_id, table_id, record_id, c.get("parentCommentId"), _j(c.get("author")),
@@ -511,8 +513,9 @@ class AirtableBackupSync(BaseSyncScript):
                 )
             cur.execute(
                 """UPDATE atb_comments SET deleted_at=now()
-                   WHERE table_id=%s AND record_id=%s AND deleted_at IS NULL AND NOT (comment_id = ANY(%s))""",
-                (table_id, record_id, [c["id"] for c in comments]),
+                   WHERE base_id=%s AND table_id=%s AND record_id=%s AND deleted_at IS NULL
+                     AND NOT (comment_id = ANY(%s))""",
+                (base_id, table_id, record_id, [c["id"] for c in comments]),
             )
             conn.commit()
         self.stats["comments_saved"] += len(comments)

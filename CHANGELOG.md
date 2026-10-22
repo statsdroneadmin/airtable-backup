@@ -8,6 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.1.2] — Fix duplicated bases overwriting each other
+
+### Fixed
+
+- Bases created by duplicating another base share Airtable table IDs. The backup
+  mixed them up: one base showed "0 tables", records from both appeared together,
+  and every sync logged false "deleted"/"restored" changes. Tables, records,
+  attachments and comments are now kept separate per base.
+
+### Note on updating
+
+- **This update clears the backup once and rebuilds it on the next sync.** The
+  existing change history was mostly false entries from this bug. Airtable is
+  untouched; the next sync pulls everything again.
+
+### Operator workflow
+
+- **Update** → health-check shows `0.1.2` → **Run sync**.
+
+---
+
 ## [0.1.1] — Fix sync failing on start
 
 ### Fixed

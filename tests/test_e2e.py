@@ -70,7 +70,7 @@ job = last_job()
 check(r1["status"] == "success", "run 1 success (429 retried transparently)")
 check(job[1] == "success" and job[2] == 253, f"core main() created + completed job_runs row {job}")
 check(one("SELECT job_run_id FROM atb_runs ORDER BY id DESC LIMIT 1") == job[0], "atb_runs linked to core's job_runs id")
-check(one("SELECT count(*) FROM atb_bases") == 2, "both bases recorded (list is unfiltered)")
+check(one("SELECT count(*) FROM atb_bases") == 3, "all 3 bases recorded (list is unfiltered)")
 check(one("SELECT count(*) FROM atb_tables") == 2, "only CRM's 2 tables synced (filter 'CRM')")
 check(one("SELECT count(*) FROM atb_records") == 253, "253 records stored")
 check(one("SELECT count(*) FROM atb_record_changes") == 0, "baseline produced no change rows")
@@ -144,9 +144,28 @@ S.schema["appOTHER"][0]["fields"].append({"id": "fldAtt", "name": "Att", "type":
 S.files["attX"] = b"xfile"
 S.records["tblX"][0]["fields"]["fldAtt"] = [S.att("attX", "x.txt", "text/plain")]
 r7 = run()
-check(r7["bases_included"] == 2 and r7["status"] == "success", "blank filter → all bases")
+check(r7["bases_included"] == 3 and r7["status"] == "success", "blank filter → all bases")
 check(one("SELECT status FROM atb_attachments WHERE attachment_id='attX'") == "disabled" and "attX" not in S.downloads,
       "downloads off → metadata only")
+
+print("\n== Duplicated base (same table IDs as CRM) ==")
+check(r7["bases_included"] == 3, "3 bases included")
+per_base = dict(q("SELECT base_id, count(*) FROM atb_tables WHERE deleted_at IS NULL GROUP BY base_id"))
+check(per_base.get("appCRM") == 2 and per_base.get("appDUP") == 2, f"each base keeps its own tables {per_base}")
+recs = dict(q("SELECT base_id, count(*) FROM atb_records WHERE table_id='tblLeads' AND deleted_at IS NULL GROUP BY base_id"))
+check(recs.get("appCRM") == 250 and recs.get("appDUP") == 40, f"records separated per base {recs}")
+check(one("SELECT count(*) FROM atb_records WHERE base_id='appCRM' AND record_id LIKE 'recD%%'") == 0, "no copy records under CRM")
+run7 = q("SELECT base_id, record_id, change_type FROM atb_record_changes WHERE run_id=(SELECT max(id) FROM atb_runs)")
+check(run7 == [("appCRM", "recL000", "deleted")],
+      f"only the real deletion (recL000, removed in run 5) is logged; no cross-base churn {run7}")
+check(one("SELECT count(*) FROM atb_attachments WHERE attachment_id='attLogo0'") == 2, "same attachment ID kept once per base")
+changes_before = one("SELECT count(*) FROM atb_record_changes")
+sdk_settings.FIELDS["download_attachments"] = "yes"
+r8 = run()
+check(r8["status"] == "success" and r8["created"] + r8["updated"] + r8["deleted"] + r8["restored"] == 0,
+      "re-sync of both bases → 0 changes (no churn)")
+check(one("SELECT count(*) FROM atb_record_changes") == changes_before, "change log did not grow")
+check(one("SELECT count(*) FROM atb_attachments WHERE base_id='appDUP' AND status='stored'") >= 1, "copy's attachments stored under the copy")
 
 print("\n== Routes ==")
 from fastapi import FastAPI, Request  # noqa: E402
@@ -170,17 +189,22 @@ H = {"X-Test-User": "tester"}
 P = "/api/plugins/airtable-backup"
 check(tc.get(f"{P}/summary").status_code == 401, "unauthenticated → 401")
 s = tc.get(f"{P}/summary", headers=H).json()
-check(s["totals"]["attachments_stored"] == 7, "summary totals")
-check({x["name"] for x in tc.get(f"{P}/bases", headers=H).json()["bases"]} == {"CRM", "Other Base"}, "bases listed")
-rec = tc.get(f"{P}/records", params={"table_id": "tblLeads", "q": "EDITED"}, headers=H).json()
+check(s["totals"]["attachments_stored"] == 12 and s["totals"]["bases"] == 3 and s["totals"]["tables"] == 5,
+      "summary totals (attachments 7 CRM + 4 copy + 1 other)")
+check({x["name"] for x in tc.get(f"{P}/bases", headers=H).json()["bases"]} == {"CRM", "Other Base", "CRM copy"}, "bases listed")
+dup = tc.get(f"{P}/records", params={"base_id": "appDUP", "table_id": "tblLeads", "limit": 500}, headers=H).json()
+check(dup["total"] == 40 and all(r["record_id"].startswith("recD") for r in dup["records"]), "copy's grid shows only copy's records")
+tl = {b["base_id"]: b["tables"] for b in tc.get(f"{P}/bases", headers=H).json()["bases"]}
+check(tl.get("appCRM") == 2 and tl.get("appDUP") == 2, f"bases list table counts {tl}")
+rec = tc.get(f"{P}/records", params={"base_id": "appCRM", "table_id": "tblLeads", "q": "EDITED"}, headers=H).json()
 check(rec["total"] == 1 and rec["records"][0]["record_id"] == "recL005", "search")
-check(tc.get(f"{P}/records", params={"table_id": "tblLeads", "include_deleted": True}, headers=H).json()["total"] == 251,
+check(tc.get(f"{P}/records", params={"base_id": "appCRM", "table_id": "tblLeads", "include_deleted": True}, headers=H).json()["total"] == 251,
       "include_deleted (250 live + 1 deleted)")
-d = tc.get(f"{P}/record", params={"table_id": "tblLeads", "record_id": "recL005"}, headers=H).json()
+d = tc.get(f"{P}/record", params={"base_id": "appCRM", "table_id": "tblLeads", "record_id": "recL005"}, headers=H).json()
 check(len(d["changes"]) == 1, "record history")
-a = tc.get(f"{P}/attachments/attLead50", headers=H)
+a = tc.get(f"{P}/attachments/appCRM/attLead50", headers=H)
 check(a.status_code == 200 and a.content == S.files["attLead50"], "attachment download")
-c = tc.get(f"{P}/export/table", params={"table_id": "tblLeads", "format": "csv"}, headers=H)
+c = tc.get(f"{P}/export/table", params={"base_id": "appCRM", "table_id": "tblLeads", "format": "csv"}, headers=H)
 rows = list(csv.reader(io.StringIO(c.content.decode("utf-8-sig"))))
 check(rows[0][:4] == ["Record ID", "Created time", "Name", "Notes"] and len(rows) == 251, f"CSV ({len(rows) - 1} rows)")
 bj = tc.get(f"{P}/export/base", params={"base_id": "appCRM"}, headers=H).json()

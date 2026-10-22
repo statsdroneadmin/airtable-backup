@@ -120,7 +120,7 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
   const [qApplied, setQApplied] = useState("");
   const [showDeleted, setShowDeleted] = useState(false);
   const [changes, setChanges] = useState<any[]>([]);
-  const [drawer, setDrawer] = useState<{ table_id: string; record_id: string } | null>(null);
+  const [drawer, setDrawer] = useState<{ base_id: string; table_id: string; record_id: string } | null>(null);
   const [detail, setDetail] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [recLoading, setRecLoading] = useState(false);
@@ -174,14 +174,14 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
   }, [baseId]);
 
   useEffect(() => {
-    if (!tableId) {
+    if (!tableId || !baseId) {
       setRecords([]);
       setTotal(0);
       return;
     }
     let live = true;
     setRecLoading(true);
-    getJson(`/records?${qs({ table_id: tableId, q: qApplied, include_deleted: showDeleted, limit: PAGE, offset })}`)
+    getJson(`/records?${qs({ base_id: baseId, table_id: tableId, q: qApplied, include_deleted: showDeleted, limit: PAGE, offset })}`)
       .then((d) => {
         if (!live) return;
         setRecords(d.records || []);
@@ -192,7 +192,7 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
     return () => {
       live = false;
     };
-  }, [tableId, qApplied, showDeleted, offset]);
+  }, [baseId, tableId, qApplied, showDeleted, offset]);
 
   useEffect(() => {
     if (!drawer) {
@@ -299,7 +299,7 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
           {bases.map((b) => (
             <div key={b.base_id}>
               <button
-                onClick={() => setBaseId(b.base_id)}
+                onClick={() => { if (b.base_id !== baseId) { setTableId(null); setTables([]); setBaseId(b.base_id); } }}
                 style={{
                   width: "100%", textAlign: "left", padding: "6px 8px", borderRadius: 6, border: "none", cursor: "pointer",
                   background: b.base_id === baseId ? C.muted : "transparent", color: C.fg, fontSize: 13,
@@ -340,11 +340,11 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
             {table && (
               <>
                 <button style={btn} disabled={busy === "csv"}
-                  onClick={() => doDownload("csv", `/export/table?${qs({ table_id: table.table_id, format: "csv", include_deleted: showDeleted })}`, `${table.name}.csv`)}>
+                  onClick={() => doDownload("csv", `/export/table?${qs({ base_id: baseId, table_id: table.table_id, format: "csv", include_deleted: showDeleted })}`, `${table.name}.csv`)}>
                   {busy === "csv" ? "Exporting…" : "Export CSV"}
                 </button>
                 <button style={btn} disabled={busy === "json"}
-                  onClick={() => doDownload("json", `/export/table?${qs({ table_id: table.table_id, format: "json", include_deleted: showDeleted })}`, `${table.name}.json`)}>
+                  onClick={() => doDownload("json", `/export/table?${qs({ base_id: baseId, table_id: table.table_id, format: "json", include_deleted: showDeleted })}`, `${table.name}.json`)}>
                   {busy === "json" ? "Exporting…" : "Export JSON"}
                 </button>
               </>
@@ -389,7 +389,7 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
                 <tbody>
                   {records.map((r) => (
                     <tr key={r.record_id}
-                      onClick={() => setDrawer({ table_id: table.table_id, record_id: r.record_id })}
+                      onClick={() => setDrawer({ base_id: baseId!, table_id: table.table_id, record_id: r.record_id })}
                       style={{ cursor: "pointer", borderBottom: `1px solid ${C.border}`, opacity: r.deleted_at ? 0.55 : 1 }}
                       onMouseEnter={(e) => (e.currentTarget.style.background = C.muted)}
                       onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
@@ -435,7 +435,7 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
         ) : (
           <div style={{ display: "flex", flexDirection: "column" }}>
             {changes.map((c) => (
-              <button key={c.id} onClick={() => setDrawer({ table_id: c.table_id, record_id: c.record_id })}
+              <button key={c.id} onClick={() => setDrawer({ base_id: c.base_id, table_id: c.table_id, record_id: c.record_id })}
                 style={{ display: "flex", gap: 10, alignItems: "center", padding: "6px 4px", border: "none", borderBottom: `1px solid ${C.border}`, background: "transparent", color: C.fg, cursor: "pointer", textAlign: "left", fontSize: 12 }}>
                 <span style={{ ...pill(STATUS[c.change_type] || "220 9% 46%"), minWidth: 62, textAlign: "center" }}>{c.change_type}</span>
                 <span style={{ fontWeight: 500, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 260 }}>{c.primary_value || c.record_id}</span>
@@ -516,7 +516,7 @@ function RecordDrawer({ detail, onClose, busy, onDownload }: {
                     <span style={{ color: C.mutedFg }}>{a.size_bytes != null ? bytes(a.size_bytes) : ""}</span>
                     {a.status === "stored" ? (
                       <button style={btn} disabled={busy === a.attachment_id}
-                        onClick={() => onDownload(a.attachment_id, `/attachments/${encodeURIComponent(a.attachment_id)}`, a.filename || a.attachment_id)}>
+                        onClick={() => onDownload(a.attachment_id, `/attachments/${encodeURIComponent(detail.table.base_id)}/${encodeURIComponent(a.attachment_id)}`, a.filename || a.attachment_id)}>
                         {busy === a.attachment_id ? "…" : "Download"}
                       </button>
                     ) : (

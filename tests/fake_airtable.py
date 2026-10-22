@@ -21,6 +21,8 @@ class State:
         self.bases = [
             {"id": "appCRM", "name": "CRM", "permissionLevel": "create"},
             {"id": "appOTHER", "name": "Other Base", "permissionLevel": "read"},
+            # Duplicated from CRM: Airtable keeps the SAME table IDs, new record IDs.
+            {"id": "appDUP", "name": "CRM copy", "permissionLevel": "create"},
         ]
         self.files = {}
         self.schema = {
@@ -70,6 +72,12 @@ class State:
         self.comments = {"recL001": [{"id": "comA", "text": "hello", "createdTime": "2024-03-01T00:00:00.000Z",
                                       "lastUpdatedTime": None,
                                       "author": {"id": "usr1", "email": "a@example.com", "name": "Ann"}}]}
+        self.schema["appDUP"] = copy.deepcopy(self.schema["appCRM"])
+        # Worst case for the backup: attachment IDs repeat in the copy too.
+        self.dup_records = {
+            t: [{**copy.deepcopy(r), "id": "recD" + r["id"][4:]} for r in self.records[t][:40]]
+            for t in ("tblLeads", "tblCos")
+        }
         self.fail_429_once = True
         self.iterator_expire_on_page = None
         self.downloads = []
@@ -143,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.fail_429_once = False
                 return self._send(429, {"errors": [{"error": "RATE_LIMIT_REACHED"}]})
             assert body.get("returnFieldsByFieldId") is True
-            recs = STATE.records[parts[2]]
+            recs = (STATE.dup_records if parts[1] == "appDUP" else STATE.records)[parts[2]]
             start = int(body.get("offset") or 0)
             if STATE.iterator_expire_on_page is not None and start and start // 100 == STATE.iterator_expire_on_page:
                 STATE.iterator_expire_on_page = None

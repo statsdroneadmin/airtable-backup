@@ -15,6 +15,41 @@ Reference: `docs/08-sop-and-discipline.md` in the parent `nousviz-plugin-authori
 
 ## Implementation phases
 
+### v0.1.2 — Fix: duplicated bases collide (tables/records keyed without base)
+
+**Ticket.** Operator's Overview shows **"Joe — 0 tables · 29 records"**, which is impossible
+unless Joe's tables were reassigned. Cause: Airtable now keeps the **same table IDs**
+when a base is duplicated (staff-confirmed:
+community.airtable.com/other-questions-13/duplicate-base-doesn-t-change-the-table-id-anymore-20664);
+record IDs change. v0.1.x keys `atb_tables` by `table_id` and `atb_records` by
+`(table_id, record_id)`, assuming table IDs are account-unique. Effects:
+- A duplicated base's table rows overwrite the original's (`base_id` flips) → base shows 0 tables.
+- Both bases' records sit under one `table_id` and appear mixed in the grid.
+- Deletion marking is per `table_id`: syncing base A marks base B's records deleted, then
+  syncing B "restores" them → false deleted/restored change rows every run.
+Attachment and comment IDs may also repeat across duplicates (unverified) → scope them by base too.
+
+**Plan.**
+1. Migration `002_atb_base_scoped_keys.sql`: one-time reset of the mirror (operator
+   approved "rebuild": the existing change log is mostly collision noise; next sync
+   re-pulls everything), then PKs `atb_tables (base_id, table_id)`,
+   `atb_records (base_id, table_id, record_id)`, `atb_attachments (base_id, attachment_id)`,
+   `atb_comments (base_id, comment_id)`.
+2. Sync: every lookup / upsert / deletion pass filtered by `base_id`.
+3. Routes + widget: `base_id` on every table/record/attachment/export call; joins on base.
+4. Harness: a duplicated base sharing table IDs with the original → assert separation,
+   correct per-base counts, zero churn on re-sync.
+
+**Test plan.**
+- [ ] Harness: duplicate base keeps its own tables/records; second sync records 0 changes
+- [ ] On NousViz after Update: Joe and John each list their own tables; record counts match Airtable
+- [ ] Re-run sync: Changes (7d) does not grow when nothing changed in Airtable
+- [ ] smoke-test + preflight pass; tag `v0.1.2` on origin
+
+**CHANGELOG stub.** See `CHANGELOG.md` "[0.1.2]".
+
+---
+
 ### v0.1.1 — Fix: every sync fails with `_start_run() got an unexpected keyword argument 'source'`
 
 **Ticket.** On first install, every sync fails immediately:

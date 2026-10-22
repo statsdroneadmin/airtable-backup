@@ -25,7 +25,7 @@ curl -fsSL "https://raw.githubusercontent.com/nousviz/nousviz-app/$CORE_REF/sdk/
 for _ in $(seq 20); do "$PG_BIN/pg_isready" -h 127.0.0.1 -p "$PORT" >/dev/null 2>&1 && break; sleep 0.5; done
 psql() { "$PG_BIN/psql" -h 127.0.0.1 -p "$PORT" -U admin -v ON_ERROR_STOP=1 -q "$@"; }
 psql -d postgres -c "CREATE DATABASE atb;" -c "CREATE ROLE nousviz_plugin LOGIN PASSWORD 'test';"
-psql -d atb -f "$ROOT/storage/migrations/001_atb_core.sql"
+for m in $(ls "$ROOT"/storage/migrations/*.sql | grep -v "_down.sql" | sort); do psql -d atb -f "$m"; done
 psql -d atb -c "
 CREATE TABLE job_runs (id BIGSERIAL PRIMARY KEY, job_id TEXT, status TEXT, source TEXT,
   started_at TIMESTAMPTZ, completed_at TIMESTAMPTZ, duration_ms INT, rows_written INT,

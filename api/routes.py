@@ -83,13 +83,13 @@ def _record_action_run(*, job_id: str, status: str, duration_ms: int, detail: di
         log_event("warning", f"Failed to write job_runs row for {job_id}", detail={"error": str(exc)})
 
 
-def _table_or_404(cur, table_id: str) -> dict:
+def _table_or_404(cur, base_id: str, table_id: str) -> dict:
     cur.execute(
         """SELECT t.table_id, t.base_id, t.name, t.description, t.primary_field_id, t.fields, t.views,
                   t.deleted_at, b.name AS base_name
            FROM atb_tables t LEFT JOIN atb_bases b ON b.base_id = t.base_id
-           WHERE t.table_id = %s""",
-        (table_id,),
+           WHERE t.base_id = %s AND t.table_id = %s""",
+        (base_id, table_id),
     )
     row = cur.fetchone()
     if not row:
@@ -227,8 +227,8 @@ def list_tables(base_id: str = Query(...), _: str = Depends(_require_analyst)) -
         cur.execute(
             """SELECT t.table_id, t.name, t.description, t.primary_field_id, t.fields, t.views,
                       t.last_synced_at, t.deleted_at, t.last_error,
-                      (SELECT count(*) FROM atb_records r WHERE r.table_id=t.table_id AND r.deleted_at IS NULL) AS records,
-                      (SELECT count(*) FROM atb_records r WHERE r.table_id=t.table_id AND r.deleted_at IS NOT NULL) AS deleted_records
+                      (SELECT count(*) FROM atb_records r WHERE r.base_id=t.base_id AND r.table_id=t.table_id AND r.deleted_at IS NULL) AS records,
+                      (SELECT count(*) FROM atb_records r WHERE r.base_id=t.base_id AND r.table_id=t.table_id AND r.deleted_at IS NOT NULL) AS deleted_records
                FROM atb_tables t WHERE t.base_id=%s
                ORDER BY t.deleted_at IS NOT NULL, t.position, lower(t.name)""",
             (base_id,),
@@ -238,6 +238,7 @@ def list_tables(base_id: str = Query(...), _: str = Depends(_require_analyst)) -
 
 @router.get(f"{BASE}/records")
 def list_records(
+    base_id: str = Query(...),
     table_id: str = Query(...),
     q: str | None = Query(None, max_length=200),
     include_deleted: bool = Query(False),
@@ -245,8 +246,8 @@ def list_records(
     offset: int = Query(0, ge=0),
     _: str = Depends(_require_analyst),
 ) -> dict[str, Any]:
-    where = ["table_id = %s"]
-    args: list[Any] = [table_id]
+    where = ["base_id = %s", "table_id = %s"]
+    args: list[Any] = [base_id, table_id]
     if not include_deleted:
         where.append("deleted_at IS NULL")
     if q and q.strip():
@@ -255,7 +256,7 @@ def list_records(
     clause = " AND ".join(where)
     with get_pg_conn() as conn:
         cur = DictCursor(conn.cursor())
-        table = _table_or_404(cur, table_id)
+        table = _table_or_404(cur, base_id, table_id)
         cur.execute(f"SELECT count(*) AS n FROM atb_records WHERE {clause}", args)
         total = cur.fetchone()["n"]
         cur.execute(
@@ -269,38 +270,38 @@ def list_records(
 
 
 @router.get(f"{BASE}/record")
-def record_detail(table_id: str = Query(...), record_id: str = Query(...),
+def record_detail(base_id: str = Query(...), table_id: str = Query(...), record_id: str = Query(...),
                   _: str = Depends(_require_analyst)) -> dict[str, Any]:
     with get_pg_conn() as conn:
         cur = DictCursor(conn.cursor())
-        table = _table_or_404(cur, table_id)
+        table = _table_or_404(cur, base_id, table_id)
         cur.execute(
             """SELECT record_id, created_time, fields, comment_count, first_seen_at, last_changed_at,
                       last_seen_at, deleted_at
-               FROM atb_records WHERE table_id=%s AND record_id=%s""",
-            (table_id, record_id),
+               FROM atb_records WHERE base_id=%s AND table_id=%s AND record_id=%s""",
+            (base_id, table_id, record_id),
         )
         rec = cur.fetchone()
         if not rec:
             raise HTTPException(status_code=404, detail="Record not found in backup")
         cur.execute(
             """SELECT id, change_type, changed_at, changed_field_ids, previous_fields
-               FROM atb_record_changes WHERE table_id=%s AND record_id=%s
+               FROM atb_record_changes WHERE base_id=%s AND table_id=%s AND record_id=%s
                ORDER BY changed_at DESC, id DESC LIMIT 200""",
-            (table_id, record_id),
+            (base_id, table_id, record_id),
         )
         changes = [_row(r) for r in cur.fetchall()]
         cur.execute(
             """SELECT attachment_id, field_id, filename, content_type, size_bytes, width, height,
                       status, error, downloaded_at
-               FROM atb_attachments WHERE table_id=%s AND record_id=%s ORDER BY first_seen_at""",
-            (table_id, record_id),
+               FROM atb_attachments WHERE base_id=%s AND table_id=%s AND record_id=%s ORDER BY first_seen_at""",
+            (base_id, table_id, record_id),
         )
         attachments = [_row(r) for r in cur.fetchall()]
         cur.execute(
             """SELECT comment_id, parent_comment_id, author, text, created_time, last_updated_time, deleted_at
-               FROM atb_comments WHERE table_id=%s AND record_id=%s ORDER BY created_time""",
-            (table_id, record_id),
+               FROM atb_comments WHERE base_id=%s AND table_id=%s AND record_id=%s ORDER BY created_time""",
+            (base_id, table_id, record_id),
         )
         comments = [_row(r) for r in cur.fetchall()]
     return {"table": _row(table), "record": _row(rec), "changes": changes,
@@ -324,13 +325,13 @@ def recent_changes(
     with get_pg_conn() as conn:
         cur = DictCursor(conn.cursor())
         cur.execute(
-            f"""SELECT c.id, c.change_type, c.changed_at, c.table_id, c.record_id, c.changed_field_ids,
+            f"""SELECT c.id, c.change_type, c.changed_at, c.base_id, c.table_id, c.record_id, c.changed_field_ids,
                        t.name AS table_name, b.name AS base_name, t.primary_field_id,
                        r.fields -> t.primary_field_id AS primary_value, t.fields AS table_fields
                 FROM atb_record_changes c
-                LEFT JOIN atb_tables t ON t.table_id = c.table_id
+                LEFT JOIN atb_tables t ON t.base_id = c.base_id AND t.table_id = c.table_id
                 LEFT JOIN atb_bases b ON b.base_id = c.base_id
-                LEFT JOIN atb_records r ON r.table_id = c.table_id AND r.record_id = c.record_id
+                LEFT JOIN atb_records r ON r.base_id = c.base_id AND r.table_id = c.table_id AND r.record_id = c.record_id
                 WHERE {' AND '.join(where)}
                 ORDER BY c.changed_at DESC, c.id DESC LIMIT %s""",
             args + [limit],
@@ -347,13 +348,13 @@ def recent_changes(
 
 # ── Attachments ─────────────────────────────────────────────────────────────
 
-@router.get(f"{BASE}/attachments/{{attachment_id}}")
-def attachment_file(attachment_id: str, _: str = Depends(_require_analyst)) -> Response:
+@router.get(f"{BASE}/attachments/{{base_id}}/{{attachment_id}}")
+def attachment_file(base_id: str, attachment_id: str, _: str = Depends(_require_analyst)) -> Response:
     with get_pg_conn() as conn:
         cur = DictCursor(conn.cursor())
         cur.execute(
-            "SELECT filename, content_type, content, status FROM atb_attachments WHERE attachment_id=%s",
-            (attachment_id,),
+            "SELECT filename, content_type, content, status FROM atb_attachments WHERE base_id=%s AND attachment_id=%s",
+            (base_id, attachment_id),
         )
         row = cur.fetchone()
     if not row or row["status"] != "stored" or row["content"] is None:
@@ -368,7 +369,7 @@ def attachment_file(attachment_id: str, _: str = Depends(_require_analyst)) -> R
 
 # ── Export ──────────────────────────────────────────────────────────────────
 
-def _iter_records(table_id: str, include_deleted: bool) -> Iterator[dict]:
+def _iter_records(base_id: str, table_id: str, include_deleted: bool) -> Iterator[dict]:
     """Keyset-paginate a table's records so exports never hold it all at once."""
     after = ""
     while True:
@@ -376,9 +377,10 @@ def _iter_records(table_id: str, include_deleted: bool) -> Iterator[dict]:
             cur = DictCursor(conn.cursor())
             cur.execute(
                 f"""SELECT record_id, created_time, fields, deleted_at FROM atb_records
-                    WHERE table_id=%s AND record_id > %s {'' if include_deleted else 'AND deleted_at IS NULL'}
+                    WHERE base_id=%s AND table_id=%s AND record_id > %s
+                      {'' if include_deleted else 'AND deleted_at IS NULL'}
                     ORDER BY record_id LIMIT %s""",
-                (table_id, after, EXPORT_BATCH),
+                (base_id, table_id, after, EXPORT_BATCH),
             )
             rows = cur.fetchall()
         if not rows:
@@ -398,13 +400,14 @@ def _record_json(r: dict, schema: list[dict]) -> dict:
 
 @router.get(f"{BASE}/export/table")
 def export_table(
+    base_id: str = Query(...),
     table_id: str = Query(...),
     format: str = Query("csv", pattern="^(csv|json)$"),
     include_deleted: bool = Query(False),
     _: str = Depends(_require_analyst),
 ) -> StreamingResponse:
     with get_pg_conn() as conn:
-        table = _table_or_404(DictCursor(conn.cursor()), table_id)
+        table = _table_or_404(DictCursor(conn.cursor()), base_id, table_id)
     schema = table["fields"] or []
     stem = _safe_filename(f"{table.get('base_name') or table['base_id']} - {table['name']}")
 
@@ -417,7 +420,7 @@ def export_table(
                               "fields": schema, "views": table.get("views") or []}}
             yield (json.dumps(head, ensure_ascii=False)[:-1] + ',"records":[').encode()
             first = True
-            for r in _iter_records(table_id, include_deleted):
+            for r in _iter_records(base_id, table_id, include_deleted):
                 yield (("" if first else ",") + json.dumps(_record_json(r, schema), ensure_ascii=False)).encode()
                 first = False
             yield b"]}"
@@ -433,7 +436,7 @@ def export_table(
         yield ("﻿").encode()  # BOM so Excel reads UTF-8
         w.writerow(header)
         n = 0
-        for r in _iter_records(table_id, include_deleted):
+        for r in _iter_records(base_id, table_id, include_deleted):
             fields = r["fields"] or {}
             row = [r["record_id"], _iso(r["created_time"]) or ""]
             row += [fmt.cell_to_text(fields.get(f.get("id"))) for f in schema]
@@ -482,7 +485,7 @@ def export_base(base_id: str = Query(...), include_deleted: bool = Query(False),
                 head["deletedAt"] = _iso(t["deleted_at"])
             yield (("," if ti else "") + json.dumps(head, ensure_ascii=False)[:-1] + ',"records":[').encode()
             first = True
-            for r in _iter_records(t["table_id"], include_deleted):
+            for r in _iter_records(base_id, t["table_id"], include_deleted):
                 yield (("" if first else ",") + json.dumps(_record_json(r, schema), ensure_ascii=False)).encode()
                 first = False
             yield b"]}"
