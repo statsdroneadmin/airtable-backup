@@ -108,3 +108,49 @@ def fields_by_name(fields: dict, schema: list[dict]) -> dict:
         if fid not in names:
             out[fid] = v
     return out
+
+
+# ── field-type helpers (grid / exports) ─────────────────────────────────────
+
+# Types Airtable sums in a footer. autoNumber and rating are numbers but
+# summing them is meaningless, so they're left out.
+SUMMABLE_TYPES = {"number", "currency", "percent", "duration", "count"}
+COMPUTED_TYPES = {"formula", "rollup", "multipleLookupValues"}
+
+
+def effective_type(field: dict) -> tuple[str | None, dict]:
+    """(type, options) a cell renders as. Formula / rollup / lookup fields
+    report their result type in options.result."""
+    ftype = field.get("type")
+    options = field.get("options") or {}
+    if ftype in COMPUTED_TYPES:
+        result = options.get("result") or {}
+        return result.get("type"), result.get("options") or {}
+    return ftype, options
+
+
+def summable_field_ids(schema: Iterable[dict]) -> list[str]:
+    return [f["id"] for f in schema if f.get("id") and effective_type(f)[0] in SUMMABLE_TYPES]
+
+
+def link_fields(schema: Iterable[dict]) -> dict[str, str]:
+    """field ID → linked table ID for link-to-record fields."""
+    out = {}
+    for f in schema:
+        if f.get("type") == "multipleRecordLinks":
+            linked = (f.get("options") or {}).get("linkedTableId")
+            if f.get("id") and linked:
+                out[f["id"]] = linked
+    return out
+
+
+def linked_record_ids(records: Iterable[dict], link_field_ids: Iterable[str]) -> set[str]:
+    ids: set[str] = set()
+    fids = list(link_field_ids)
+    for r in records:
+        fields = r.get("fields") or {}
+        for fid in fids:
+            v = fields.get(fid)
+            if isinstance(v, list):
+                ids.update(x for x in v if isinstance(x, str))
+    return ids

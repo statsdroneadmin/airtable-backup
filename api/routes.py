@@ -236,16 +236,72 @@ def list_tables(base_id: str = Query(...), _: str = Depends(_require_analyst)) -
         return {"tables": [_row(r) for r in cur.fetchall()]}
 
 
+MAX_GROUPS_ORDERED = 2000
+
+# Sum of a numeric cell; lookups/rollups arrive as arrays of numbers.
+_SUM_SQL = (
+    "SUM(CASE jsonb_typeof(fields->%s) "
+    "WHEN 'number' THEN (fields->>%s)::numeric "
+    "WHEN 'array' THEN (SELECT SUM(e::numeric) FROM jsonb_array_elements_text(fields->%s) e "
+    r"WHERE e ~ '^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$') END)"
+)
+
+
+def _sums_sql(field_ids: list[str]) -> tuple[str, list[Any]]:
+    if not field_ids:
+        return "", []
+    parts, args = [], []
+    for i, fid in enumerate(field_ids):
+        parts.append(f"{_SUM_SQL} AS s{i}")
+        args += [fid, fid, fid]
+    return ", " + ", ".join(parts), args
+
+
+def _sums_from(row: dict, field_ids: list[str]) -> dict[str, float]:
+    out = {}
+    for i, fid in enumerate(field_ids):
+        v = row.get(f"s{i}")
+        if v is not None:
+            out[fid] = float(v)
+    return out
+
+
+def _resolve_links(cur, base_id: str, record_ids: set[str]) -> dict[str, str]:
+    """record ID → display value of that record's primary field (same base)."""
+    if not record_ids:
+        return {}
+    cur.execute(
+        """SELECT r.record_id, r.fields -> t.primary_field_id AS pv
+           FROM atb_records r
+           JOIN atb_tables t ON t.base_id = r.base_id AND t.table_id = r.table_id
+           WHERE r.base_id = %s AND r.record_id = ANY(%s)""",
+        (base_id, list(record_ids)),
+    )
+    return {r["record_id"]: (fmt.cell_to_text(r["pv"]) or r["record_id"]) for r in cur.fetchall()}
+
+
+def _group_label(value: Any, is_link: bool, links: dict[str, str]) -> str:
+    if is_link and isinstance(value, list):
+        return ", ".join(links.get(x, x) for x in value if isinstance(x, str))
+    return fmt.cell_to_text(value)
+
+
 @router.get(f"{BASE}/records")
 def list_records(
     base_id: str = Query(...),
     table_id: str = Query(...),
     q: str | None = Query(None, max_length=200),
     include_deleted: bool = Query(False),
-    limit: int = Query(50, ge=1, le=500),
+    sort: str | None = Query(None, max_length=40),
+    dir: str = Query("asc", pattern="^(asc|desc)$"),
+    group_by: str | None = Query(None, max_length=40),
+    limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     _: str = Depends(_require_analyst),
 ) -> dict[str, Any]:
+    """One page of records in Airtable's order (or sorted / grouped), with
+    per-group counts and sums and whole-result totals for numeric fields,
+    computed over every matching record, not just this page."""
     where = ["base_id = %s", "table_id = %s"]
     args: list[Any] = [base_id, table_id]
     if not include_deleted:
@@ -254,19 +310,76 @@ def list_records(
         where.append("(fields::text ILIKE %s OR record_id = %s)")
         args += [f"%{q.strip()}%", q.strip()]
     clause = " AND ".join(where)
+
     with get_pg_conn() as conn:
         cur = DictCursor(conn.cursor())
         table = _table_or_404(cur, base_id, table_id)
-        cur.execute(f"SELECT count(*) AS n FROM atb_records WHERE {clause}", args)
-        total = cur.fetchone()["n"]
+        schema = table["fields"] or []
+        field_ids = {f.get("id") for f in schema}
+        for name, fid in (("sort", sort), ("group_by", group_by)):
+            if fid and fid not in field_ids:
+                raise HTTPException(status_code=400, detail=f"Unknown field for {name}: {fid}")
+        sum_ids = fmt.summable_field_ids(schema)
+        links_by_field = fmt.link_fields(schema)
+        sums_sql, sums_args = _sums_sql(sum_ids)
+
+        cur.execute(f"SELECT count(*) AS n{sums_sql} FROM atb_records WHERE {clause}", sums_args + args)
+        trow = cur.fetchone()
+        total = trow["n"]
+        totals = _sums_from(trow, sum_ids)
+
+        groups: list[dict] = []
+        group_order: list[str] | None = None
+        link_ids: set[str] = set()
+        if group_by:
+            cur.execute(
+                f"""SELECT (fields -> %s)::text AS gkey, fields -> %s AS gval, count(*) AS n{sums_sql}
+                    FROM atb_records WHERE {clause} GROUP BY 1, 2""",
+                [group_by, group_by] + sums_args + args,
+            )
+            raw = cur.fetchall()
+            is_link = group_by in links_by_field
+            if is_link:
+                for g in raw:
+                    if isinstance(g["gval"], list):
+                        link_ids.update(x for x in g["gval"] if isinstance(x, str))
+            group_links = _resolve_links(cur, base_id, link_ids)
+            for g in raw:
+                groups.append({"key": g["gkey"], "value": g["gval"], "count": g["n"],
+                               "label": _group_label(g["gval"], is_link, group_links),
+                               "sums": _sums_from(g, sum_ids)})
+            numeric = all(isinstance(g["value"], (int, float)) for g in groups if g["value"] is not None)
+            groups.sort(key=lambda g: (g["value"] is None or g["label"] == "",
+                                       g["value"] if numeric and g["value"] is not None else 0,
+                                       g["label"].lower()))
+            if len(groups) <= MAX_GROUPS_ORDERED:
+                group_order = [g["key"] for g in groups]
+
+        order: list[str] = []
+        order_args: list[Any] = []
+        if group_by:
+            if group_order is not None:
+                order.append("array_position(%s::text[], (fields -> %s)::text)")
+                order_args += [group_order, group_by]
+            else:
+                order.append("(fields -> %s)::text NULLS LAST")
+                order_args.append(group_by)
+        if sort:
+            order.append(f"fields -> %s {'DESC' if dir == 'desc' else 'ASC'} NULLS LAST")
+            order_args.append(sort)
+        order += ["position NULLS LAST", "created_time NULLS LAST", "record_id"]
+        gkey_sql = ", (fields -> %s)::text AS gkey" if group_by else ""
         cur.execute(
-            f"""SELECT record_id, created_time, fields, comment_count, last_changed_at, deleted_at
+            f"""SELECT record_id, created_time, fields, comment_count, last_changed_at, deleted_at{gkey_sql}
                 FROM atb_records WHERE {clause}
-                ORDER BY created_time NULLS LAST, record_id LIMIT %s OFFSET %s""",
-            args + [limit, offset],
+                ORDER BY {', '.join(order)} LIMIT %s OFFSET %s""",
+            ([group_by] if group_by else []) + args + order_args + [limit, offset],
         )
         rows = [_row(r) for r in cur.fetchall()]
-    return {"table": _row(table), "total": total, "records": rows}
+        link_ids |= fmt.linked_record_ids(rows, links_by_field)
+        links = _resolve_links(cur, base_id, link_ids)
+    return {"table": _row(table), "total": total, "records": rows, "totals": totals,
+            "summable_field_ids": sum_ids, "groups": groups, "links": links}
 
 
 @router.get(f"{BASE}/record")
@@ -304,8 +417,11 @@ def record_detail(base_id: str = Query(...), table_id: str = Query(...), record_
             (base_id, table_id, record_id),
         )
         comments = [_row(r) for r in cur.fetchall()]
+        # Names for linked records in the current values and in history.
+        pseudo = [dict(rec)] + [{"fields": c.get("previous_fields") or {}} for c in changes]
+        links = _resolve_links(cur, base_id, fmt.linked_record_ids(pseudo, fmt.link_fields(table["fields"] or [])))
     return {"table": _row(table), "record": _row(rec), "changes": changes,
-            "attachments": attachments, "comments": comments}
+            "attachments": attachments, "comments": comments, "links": links}
 
 
 @router.get(f"{BASE}/changes")
@@ -427,6 +543,27 @@ def export_table(
         return StreamingResponse(gen_json(), media_type="application/json",
                                  headers={"Content-Disposition": f'attachment; filename="{stem}.json"'})
 
+    # Linked records are written as their primary-field values, like
+    # Airtable's own CSV export. The JSON exports keep record IDs.
+    link_by_field = fmt.link_fields(schema)
+    link_names: dict[str, str] = {}
+    if link_by_field:
+        with get_pg_conn() as conn:
+            cur = DictCursor(conn.cursor())
+            cur.execute(
+                """SELECT r.record_id, r.fields -> t.primary_field_id AS pv
+                   FROM atb_records r
+                   JOIN atb_tables t ON t.base_id = r.base_id AND t.table_id = r.table_id
+                   WHERE r.base_id = %s AND r.table_id = ANY(%s)""",
+                (base_id, list(set(link_by_field.values()))),
+            )
+            link_names = {x["record_id"]: fmt.cell_to_text(x["pv"]) or x["record_id"] for x in cur.fetchall()}
+
+    def csv_cell(fid: str, value: Any) -> str:
+        if fid in link_by_field and isinstance(value, list):
+            return ", ".join(link_names.get(x, x) for x in value if isinstance(x, str))
+        return fmt.cell_to_text(value)
+
     def gen_csv() -> Iterator[bytes]:
         buf = io.StringIO()
         w = csv.writer(buf)
@@ -439,7 +576,7 @@ def export_table(
         for r in _iter_records(base_id, table_id, include_deleted):
             fields = r["fields"] or {}
             row = [r["record_id"], _iso(r["created_time"]) or ""]
-            row += [fmt.cell_to_text(fields.get(f.get("id"))) for f in schema]
+            row += [csv_cell(f.get("id"), fields.get(f.get("id"))) for f in schema]
             if include_deleted:
                 row.append(_iso(r["deleted_at"]) or "")
             w.writerow(row)

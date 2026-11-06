@@ -36,4 +36,22 @@ GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO nousviz_plugin;"
 
 ATB_ADMIN_DSN="host=127.0.0.1 port=$PORT dbname=atb user=admin" \
 ATB_DSN="host=127.0.0.1 port=$PORT dbname=atb user=nousviz_plugin password=test" \
+ATB_FIXTURES="$TMP/fixtures.json" \
   python3 "$HERE/test_e2e.py"
+
+# Widget render test (jsdom + React 18) against the captured route output.
+# Deps cached in tests/.widget-test (gitignored). Skip with ATB_SKIP_WIDGET=1.
+if [ "${ATB_SKIP_WIDGET:-0}" != "1" ]; then
+  WT="$HERE/.widget-test"
+  if [ ! -d "$WT/node_modules/jsdom" ]; then
+    mkdir -p "$WT"
+    echo '{"name":"atb-widget-test","private":true,"type":"module"}' > "$WT/package.json"
+    (cd "$WT" && npm install --silent react@18 react-dom@18 jsdom@24 >/dev/null)
+  fi
+  "$ROOT/widget/node_modules/.bin/esbuild" "$ROOT/widget/AirtableBackupApp.tsx" --bundle --format=esm \
+    --jsx=automatic --target=es2020 --external:react --external:react/jsx-runtime \
+    --outfile="$WT/bundle.mjs" --log-level=warning
+  cp "$HERE/render_widget.mjs" "$WT/render_widget.mjs"
+  echo; echo "== Widget render =="
+  (cd "$WT" && node render_widget.mjs ./bundle.mjs "$TMP/fixtures.json")
+fi

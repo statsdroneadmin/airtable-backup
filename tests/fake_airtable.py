@@ -34,9 +34,15 @@ class State:
                      {"id": "fldStatus", "name": "Status", "type": "singleSelect"},
                      {"id": "fldFiles", "name": "Files", "type": "multipleAttachments"},
                      {"id": "fldOwner", "name": "Owner", "type": "singleCollaborator"},
-                     {"id": "fldCo", "name": "Company", "type": "multipleRecordLinks"},
+                     {"id": "fldCo", "name": "Company", "type": "multipleRecordLinks",
+                      "options": {"linkedTableId": "tblCos", "prefersSingleRecordLink": False}},
+                     {"id": "fldAmt", "name": "RRP", "type": "currency", "options": {"precision": 2, "symbol": "$"}},
+                     {"id": "fldSize", "name": "Size (from Company)", "type": "multipleLookupValues",
+                      "options": {"result": {"type": "number", "options": {"precision": 0}}}},
                  ],
-                 "views": [{"id": "viwGrid", "name": "Grid view", "type": "grid"}]},
+                 "views": [{"id": "viwGrid", "name": "Grid view", "type": "grid",
+                            "visibleFieldIds": ["fldName", "fldAmt", "fldCo", "fldStatus"]},
+                           {"id": "viwKan", "name": "Board", "type": "kanban"}]},
                 {"id": "tblCos", "name": "Companies", "primaryFieldId": "fldCoName", "description": "orgs",
                  "fields": [{"id": "fldCoName", "name": "Company name", "type": "singleLineText"},
                             {"id": "fldLogo", "name": "Logo", "type": "multipleAttachments"}],
@@ -57,7 +63,8 @@ class State:
                                                       "fldLogo": [self.att(att, "logo.png", "image/png")]}})
         for i in range(250):
             f = {"fldName": f"Lead {i}", "fldStatus": ["New", "Won", "Lost"][i % 3],
-                 "fldOwner": {"id": "usr1", "email": "a@example.com", "name": "Ann"}, "fldCo": [f"recCo{i % 3}"]}
+                 "fldOwner": {"id": "usr1", "email": "a@example.com", "name": "Ann"}, "fldCo": [f"recCo{i % 3}"],
+                 "fldAmt": 100 + i * 10, "fldSize": [i % 3 + 1]}
             if i % 2 == 0:
                 f["fldNotes"] = f"note {i}\nline2"
             if i % 50 == 0:
@@ -79,6 +86,8 @@ class State:
             for t in ("tblLeads", "tblCos")
         }
         self.fail_429_once = True
+        self.reject_include = False      # simulate Airtable rejecting include[]=visibleFieldIds
+        self.include_seen = []
         self.iterator_expire_on_page = None
         self.downloads = []
 
@@ -134,7 +143,17 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/v0/meta/bases":
             return self._send(200, {"bases": STATE.bases})
         if len(parts) == 5 and parts[1] == "meta" and parts[4] == "tables":
-            return self._send(200, {"tables": copy.deepcopy(STATE.schema[parts[3]])})
+            q = urllib.parse.parse_qs(u.query)
+            include = q.get("include[]", [])
+            STATE.include_seen.append(include)
+            if include and STATE.reject_include:
+                return self._send(422, {"error": {"type": "INVALID_REQUEST_UNKNOWN", "message": "bad include"}})
+            tables = copy.deepcopy(STATE.schema[parts[3]])
+            if "visibleFieldIds" not in include:
+                for t in tables:
+                    for v in t.get("views") or []:
+                        v.pop("visibleFieldIds", None)
+            return self._send(200, {"tables": tables})
         if len(parts) == 5 and parts[4] == "comments":
             return self._send(200, {"comments": STATE.comments.get(parts[3], []), "offset": None})
         self._send(404, {"error": "NOT_FOUND"})

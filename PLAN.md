@@ -15,6 +15,49 @@ Reference: `docs/08-sop-and-discipline.md` in the parent `nousviz-plugin-authori
 
 ## Implementation phases
 
+### v0.2.0 — Airtable-style grid
+
+**Ticket.** The operator compared the plugin's grid with their Airtable view (Sponsorship Slots
+2026, grouped by Page) and couldn't recognise their data. From their screenshots:
+- Linked fields (Page, January 2026, …) show record IDs (`rec36V7G0ZlkciypK`) instead of names.
+- Currency shows `1000` instead of `$1,000.00`; no type-aware formatting.
+- Only the first 8 fields of the table's field order are shown, not the view's columns.
+- Rows are sorted by created time, not Airtable's order; no grouping, no sums.
+
+Verified API facts (field-model docs): link cells are `array<string>` of record IDs with
+`options.linkedTableId`; currency/number/percent carry `options.precision` (+ `symbol`);
+percent cells are fractions (0.123 = 12.3 %); duration is seconds; formula/rollup/lookup
+carry `options.result` {type, options}. Base schema accepts `include` = `visibleFieldIds`
+(grid views); the exact query encoding isn't shown in the docs → send `include[]=visibleFieldIds`
+and fall back to a plain request on 400/422 so a wrong guess can't break a sync.
+View filters/sorts/grouping are NOT exposed by the API.
+
+**Plan.**
+1. Migration `003_atb_record_position.sql`: `atb_records.position` = index in Airtable's
+   list order, written every pass → default grid order matches Airtable.
+2. Sync: request `visibleFieldIds` (with fallback); store positions.
+3. `/records`: `sort`/`dir`, `group_by` → per-group counts + numeric sums over the full
+   filtered set, whole-table totals, and a `links` map (record ID → linked record's primary
+   value, same base). `/record` returns `links` too. CSV export writes linked names.
+4. Widget: column set = an Airtable view's visible fields (default: first view) or all
+   fields; type-aware formatting; linked names as chips; sticky first column; click-to-sort;
+   group-by picker with group header rows + sums; totals footer.
+5. Harness: currency + numeric lookup + link fields, include fallback, positions,
+   grouping/sums/links assertions; jsdom render test of the widget against real route output.
+
+**Test plan.**
+- [ ] Harness green incl. groups/sums/links/position + widget render test
+- [ ] On NousViz: Sponsorship Slots 2026 shows Slot · RRP · Page · January 2026 … in the
+      view's order; Page shows "All Affiliate Programs"; RRP shows $1,000.00
+- [ ] Group by Page → "All Affiliate Programs — 20", RRP sum $8,250.00; footer RRP sum $78,850.00
+      (matches Airtable's footers)
+- [ ] CSV export shows linked names
+- [ ] smoke-test + preflight pass; tag `v0.2.0` on origin
+
+**CHANGELOG stub.** See `CHANGELOG.md` "[0.2.0]".
+
+---
+
 ### v0.1.2 — Fix: duplicated bases collide (tables/records keyed without base)
 
 **Ticket.** Operator's Overview shows **"Joe — 0 tables · 29 records"**, which is impossible

@@ -214,6 +214,74 @@ check(tcn["ok"] and "usrTEST" in tcn["toast"], f"test-connection: {tcn['toast']}
 hc = tc.get(f"{P}/health-check", headers=H).json()
 check(hc["version"] == routes._plugin_version(), f"health-check version {hc['version']}")
 
+print("\n== v0.2.0 grid: order, views, links, grouping, sums ==")
+live = [r for r in S.records["tblLeads"]]  # fake's current Airtable order (all live in CRM)
+R = lambda **kw: tc.get(f"{P}/records", params={"base_id": "appCRM", "table_id": "tblLeads", **kw}, headers=H)
+d = R(limit=100).json()
+check([r["record_id"] for r in d["records"]] == [r["id"] for r in live[:100]],
+      "default order = Airtable's list order (position), not created time")
+views = {v["id"]: v for v in d["table"]["views"]}
+check(views["viwGrid"].get("visibleFieldIds") == ["fldName", "fldAmt", "fldCo", "fldStatus"],
+      "grid view's visibleFieldIds stored (include[]=visibleFieldIds)")
+check(["visibleFieldIds"] in S.include_seen, "sync asked for visibleFieldIds")
+check(d["links"].get("recCo0") == "Company 0" and d["links"].get("recCo2") == "Company 2", "links map → linked primary names")
+amt = sum(r["fields"].get("fldAmt", 0) for r in live)
+size = sum(sum(r["fields"].get("fldSize", [])) for r in live)
+check(abs(d["totals"].get("fldAmt", -1) - amt) < 1e-6, f"currency total over ALL records ({d['totals'].get('fldAmt')} == {amt})")
+check(abs(d["totals"].get("fldSize", -1) - size) < 1e-6, f"lookup-array total ({d['totals'].get('fldSize')} == {size})")
+check(set(d["summable_field_ids"]) == {"fldAmt", "fldSize", "fldScore"}, f"summable fields {d['summable_field_ids']}")
+
+g = R(group_by="fldStatus", limit=500).json()
+want = {}
+for r in live:
+    k = r["fields"].get("fldStatus") or ""
+    want.setdefault(k, [0, 0])
+    want[k][0] += 1
+    want[k][1] += r["fields"].get("fldAmt", 0)
+got = {x["label"]: [x["count"], x["sums"].get("fldAmt", 0)] for x in g["groups"]}
+check(got == {k: [c, float(a)] for k, (c, a) in want.items()}, f"group counts + sums by Status {got}")
+check(g["groups"][-1]["label"] == "", "empty group sorts last")
+check(sum(x["count"] for x in g["groups"]) == g["total"], "group counts add up to total")
+
+gc = R(group_by="fldCo", limit=500).json()
+labels = [x["label"] for x in gc["groups"]]
+check(labels == ["Company 0", "Company 1", "Company 2", ""], f"link groups labelled by name, in name order {labels}")
+order = {x["key"]: i for i, x in enumerate(gc["groups"])}
+seq = [order[r["gkey"] if r["gkey"] is not None else None] for r in gc["records"]]
+check(seq == sorted(seq), "rows follow group order")
+
+sd = R(sort="fldAmt", dir="desc", limit=5).json()
+check(sd["records"][0]["fields"]["fldAmt"] == max(r["fields"].get("fldAmt", 0) for r in live), "sort by currency desc")
+check(R(sort="fldNOPE").status_code == 400, "unknown sort field → 400")
+
+det = tc.get(f"{P}/record", params={"base_id": "appCRM", "table_id": "tblLeads", "record_id": "recL005"}, headers=H).json()
+check(det["links"].get("recCo2") == "Company 2", "record detail resolves link names")
+c2 = tc.get(f"{P}/export/table", params={"base_id": "appCRM", "table_id": "tblLeads", "format": "csv"}, headers=H)
+rows2 = list(csv.reader(io.StringIO(c2.content.decode("utf-8-sig"))))
+hdr = rows2[0]
+r50 = next(r for r in rows2 if r[0] == "recL050")
+check(r50[hdr.index("Company")] == "Company 2" and r50[hdr.index("RRP")] == "600", "CSV: linked names, raw numbers")
+
+FIXTURES = {
+    "summary": tc.get(f"{P}/summary", headers=H).json(),
+    "bases": tc.get(f"{P}/bases", headers=H).json(),
+    "changes": tc.get(f"{P}/changes", params={"limit": 30}, headers=H).json(),
+    "tables": tc.get(f"{P}/tables", params={"base_id": "appCRM"}, headers=H).json(),
+    "records": d, "records_grouped": gc,
+    "record": det,
+}
+
+print("\n== include[] rejected → fallback ==")
+S.reject_include = True
+r9 = run()
+S.reject_include = False
+check(r9["status"] == "success", "sync succeeds when Airtable rejects include[] (falls back)")
+check(S.include_seen[-2:] == [["visibleFieldIds"], []] or [] in S.include_seen, "retried without include")
+
+if os.environ.get("ATB_FIXTURES"):
+    import json as _json
+    Path(os.environ["ATB_FIXTURES"]).write_text(_json.dumps(FIXTURES, default=str))
+
 print("\n== Hooks ==")
 spec = importlib.util.spec_from_file_location("atb_hooks", PLUGIN / "hooks" / "lifecycle.py")
 hooks = importlib.util.module_from_spec(spec)

@@ -123,7 +123,16 @@ class AirtableClient:
                 return bases
 
     def base_schema(self, base_id: str) -> list[dict]:
-        page = self._request("GET", f"/meta/bases/{_q(base_id)}/tables", bucket=base_id)
+        """Tables with fields + views. Asks for each grid view's visibleFieldIds;
+        the docs list `include` as an array but don't show its encoding, so a
+        rejected request (400/422) falls back to the plain schema call."""
+        path = f"/meta/bases/{_q(base_id)}/tables"
+        try:
+            page = self._request("GET", path, bucket=base_id, query={"include[]": "visibleFieldIds"})
+        except AirtableError as e:
+            if e.status not in (400, 422):
+                raise
+            page = self._request("GET", path, bucket=base_id)
         return page.get("tables") or []
 
     # ── data ─────────────────────────────────────────────────────────────────

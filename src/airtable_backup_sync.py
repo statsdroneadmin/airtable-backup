@@ -294,7 +294,7 @@ class AirtableBackupSync(BaseSyncScript):
                 seen = 0
                 for page in self.client.iter_record_pages(
                         base_id, table_id, with_comment_count=self.cfg["include_comments"]):
-                    comment_targets = self._write_page(base_id, table_id, page, log_changes)
+                    comment_targets = self._write_page(base_id, table_id, page, log_changes, start_pos=seen)
                     seen += len(page)
                     self.stats["records_seen"] += len(page)
                     if att_fields:
@@ -335,8 +335,11 @@ class AirtableBackupSync(BaseSyncScript):
             )
             conn.commit()
 
-    def _write_page(self, base_id: str, table_id: str, records: list[dict], log_changes: bool) -> list[str]:
-        """Upsert one page. Returns record IDs whose comments need (re)fetching."""
+    def _write_page(self, base_id: str, table_id: str, records: list[dict], log_changes: bool,
+                    start_pos: int = 0) -> list[str]:
+        """Upsert one page. `start_pos` is the page's offset in Airtable's list
+        order (stored as `position`). Returns record IDs whose comments need
+        (re)fetching."""
         if not records:
             return []
         ids = [r["id"] for r in records]
@@ -349,9 +352,10 @@ class AirtableBackupSync(BaseSyncScript):
                 (base_id, table_id, ids),
             )
             existing = {r[0]: r for r in cur.fetchall()}
-            unchanged: list[str] = []
-            for rec in records:
+            unchanged: list[tuple[str, int]] = []
+            for idx, rec in enumerate(records):
                 rid = rec["id"]
+                pos = start_pos + idx
                 fields = fmt.scrub(rec.get("fields") or {})
                 h = fmt.content_hash(fields)
                 cc = rec.get("commentCount")
@@ -364,9 +368,9 @@ class AirtableBackupSync(BaseSyncScript):
                 if prev is None:
                     cur.execute(
                         """INSERT INTO atb_records (table_id, record_id, base_id, created_time, fields,
-                                                    content_hash, comment_count, last_seen_run_id)
-                           VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s)""",
-                        (table_id, rid, base_id, rec.get("createdTime"), _j(fields), h, cc, self.atb_run_id),
+                                                    content_hash, comment_count, last_seen_run_id, position)
+                           VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)""",
+                        (table_id, rid, base_id, rec.get("createdTime"), _j(fields), h, cc, self.atb_run_id, pos),
                     )
                     if log_changes:
                         self._change(cur, base_id, table_id, rid, "created", sorted(fields), None)
@@ -380,9 +384,9 @@ class AirtableBackupSync(BaseSyncScript):
                     cur.execute(
                         """UPDATE atb_records SET fields=%s::jsonb, content_hash=%s, comment_count=%s,
                                   created_time=COALESCE(%s, created_time), last_changed_at=now(),
-                                  last_seen_at=now(), last_seen_run_id=%s, deleted_at=NULL
+                                  last_seen_at=now(), last_seen_run_id=%s, deleted_at=NULL, position=%s
                            WHERE base_id=%s AND table_id=%s AND record_id=%s""",
-                        (_j(fields), h, cc, rec.get("createdTime"), self.atb_run_id, base_id, table_id, rid),
+                        (_j(fields), h, cc, rec.get("createdTime"), self.atb_run_id, pos, base_id, table_id, rid),
                     )
                     kind = "restored" if was_deleted else "updated"
                     if log_changes or was_deleted:
@@ -390,18 +394,20 @@ class AirtableBackupSync(BaseSyncScript):
                         self.stats[kind] += 1
                 elif cc != prev_cc:
                     cur.execute(
-                        """UPDATE atb_records SET comment_count=%s, last_seen_at=now(), last_seen_run_id=%s
+                        """UPDATE atb_records SET comment_count=%s, last_seen_at=now(), last_seen_run_id=%s,
+                                  position=%s
                            WHERE base_id=%s AND table_id=%s AND record_id=%s""",
-                        (cc, self.atb_run_id, base_id, table_id, rid),
+                        (cc, self.atb_run_id, pos, base_id, table_id, rid),
                     )
                 else:
-                    unchanged.append(rid)
+                    unchanged.append((rid, pos))
 
             if unchanged:
                 cur.execute(
-                    """UPDATE atb_records SET last_seen_at=now(), last_seen_run_id=%s
-                       WHERE base_id=%s AND table_id=%s AND record_id = ANY(%s)""",
-                    (self.atb_run_id, base_id, table_id, unchanged),
+                    """UPDATE atb_records r SET last_seen_at=now(), last_seen_run_id=%s, position=v.pos
+                       FROM (SELECT unnest(%s::text[]) AS rid, unnest(%s::int[]) AS pos) v
+                       WHERE r.base_id=%s AND r.table_id=%s AND r.record_id = v.rid""",
+                    (self.atb_run_id, [u[0] for u in unchanged], [u[1] for u in unchanged], base_id, table_id),
                 )
             conn.commit()
         return comment_targets

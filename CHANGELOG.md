@@ -8,6 +8,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.2.0] — Airtable-style grid
+
+### Added
+
+- **Linked records show their names**, e.g. "All Affiliate Programs" instead of
+  `rec36V7G0ZlkciypK`, in the grid, the record panel and CSV exports.
+- **Values formatted like Airtable:** currency (`$1,000.00`), numbers, percent, dates,
+  durations, checkboxes, ratings, select tags.
+- **Columns follow your Airtable views:** pick a view to see its visible fields in its
+  column order, or "All fields". The first column stays visible while scrolling sideways.
+- **Airtable's row order** by default; click a column header to sort.
+- **Group by any field**, with record counts and sums per group, plus a totals row,
+  matching Airtable's footers.
+
+### Notes
+
+- Airtable's API doesn't expose a view's filters, sorting or grouping, so pick the
+  grouping here. Your choice is remembered per table in this browser.
+- Row order and view columns fill in on the first sync after updating.
+
+### Operator workflow
+
+- **Update** → health-check shows `0.2.0` → **Run sync** → hard-refresh.
+
+---
+
 ## [0.1.2] — Fix duplicated bases overwriting each other
 
 ### Fixed

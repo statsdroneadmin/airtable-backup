@@ -34,3 +34,4 @@ Thumbs.db
 
 # Downloaded by tests/run.sh (core sync.py) — not vendored
 tests/sdk_stub/nousviz_sdk/sync.py
+tests/.widget-test/

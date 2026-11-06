@@ -10,6 +10,7 @@
 // token is sent; a plain <a href> would not carry it.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { RecordGrid, formatCell, type Field, type Group, type Rec, type View } from "./atbGrid";
 
 const SLUG = "airtable-backup";
 const api = (path: string) => window.NousViz.widgets.apiFetch(`/api/plugins/${SLUG}${path}`);
@@ -19,10 +20,18 @@ const qs = (o: Record<string, string | number | boolean | undefined | null>) =>
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
     .join("&");
 
-type Field = { id: string; name: string; type: string; description?: string };
 type Base = { base_id: string; name: string; tables: number; records: number; last_synced_at: string | null; deleted_at: string | null; last_error: string | null };
-type Table = { table_id: string; name: string; fields: Field[]; primary_field_id: string; records: number; deleted_records: number; last_synced_at: string | null; deleted_at: string | null; last_error: string | null };
-type Rec = { record_id: string; created_time: string | null; fields: Record<string, any>; deleted_at: string | null; last_changed_at: string | null };
+type Table = { table_id: string; name: string; fields: Field[]; views: View[]; primary_field_id: string; records: number; deleted_records: number; last_synced_at: string | null; deleted_at: string | null; last_error: string | null };
+type Prefs = { viewId?: string; groupBy?: string };
+
+// Per-table view / grouping choice, remembered in this browser only.
+const prefKey = (b: string, t: string) => `atb:prefs:${b}:${t}`;
+function loadPrefs(b: string, t: string): Prefs {
+  try { return JSON.parse(window.localStorage.getItem(prefKey(b, t)) || "{}") || {}; } catch { return {}; }
+}
+function savePrefs(b: string, t: string, p: Prefs) {
+  try { window.localStorage.setItem(prefKey(b, t), JSON.stringify(p)); } catch { /* storage unavailable */ }
+}
 
 // ── tokens ───────────────────────────────────────────────────────────────────
 const C = {
@@ -105,7 +114,7 @@ async function getJson(path: string) {
 }
 
 // ── component ────────────────────────────────────────────────────────────────
-const PAGE = 50;
+const PAGE = 100;
 
 export default function AirtableBackupApp(_: CustomWidgetProps) {
   const [summary, setSummary] = useState<any>(null);
@@ -115,6 +124,12 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
   const [tableId, setTableId] = useState<string | null>(null);
   const [records, setRecords] = useState<Rec[]>([]);
   const [total, setTotal] = useState(0);
+  const [links, setLinks] = useState<Record<string, string>>({});
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [totals, setTotals] = useState<Record<string, number>>({});
+  const [summable, setSummable] = useState<Set<string>>(new Set());
+  const [sort, setSort] = useState<{ fid: string; dir: "asc" | "desc" } | null>(null);
+  const [prefs, setPrefs] = useState<Prefs>({});
   const [offset, setOffset] = useState(0);
   const [q, setQ] = useState("");
   const [qApplied, setQApplied] = useState("");
@@ -129,13 +144,28 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
   const [busy, setBusy] = useState<string | null>(null);
 
   const table = useMemo(() => tables.find((t) => t.table_id === tableId) || null, [tables, tableId]);
+  // Views that tell us their visible columns (grid views, when Airtable returns them).
+  const views = useMemo(() => (table?.views || []).filter((v) => Array.isArray(v.visibleFieldIds) && v.visibleFieldIds.length), [table]);
+  const viewId = prefs.viewId && (prefs.viewId === "all" || views.some((v) => v.id === prefs.viewId)) ? prefs.viewId : (views[0]?.id ?? "all");
+  const groupBy = prefs.groupBy && table?.fields.some((f) => f.id === prefs.groupBy) ? prefs.groupBy : "";
   const columns = useMemo(() => {
     if (!table) return [] as Field[];
     const f = table.fields || [];
-    const primary = f.find((x) => x.id === table.primary_field_id);
-    const rest = f.filter((x) => x.id !== table.primary_field_id);
-    return (primary ? [primary, ...rest] : rest).slice(0, 8);
-  }, [table]);
+    const byId = new Map(f.map((x) => [x.id, x]));
+    const view = views.find((v) => v.id === viewId);
+    if (view?.visibleFieldIds) return view.visibleFieldIds.map((id) => byId.get(id)).filter(Boolean) as Field[];
+    const primary = byId.get(table.primary_field_id);
+    return primary ? [primary, ...f.filter((x) => x.id !== primary.id)] : f;
+  }, [table, views, viewId]);
+  const groupField = table?.fields.find((f) => f.id === groupBy);
+
+  function updatePrefs(p: Prefs) {
+    if (!baseId || !tableId) return;
+    const next = { ...prefs, ...p };
+    setPrefs(next);
+    savePrefs(baseId, tableId, next);
+    setOffset(0);
+  }
 
   const loadTop = useCallback(async () => {
     try {
@@ -174,6 +204,11 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
   }, [baseId]);
 
   useEffect(() => {
+    setPrefs(baseId && tableId ? loadPrefs(baseId, tableId) : {});
+    setSort(null);
+  }, [baseId, tableId]);
+
+  useEffect(() => {
     if (!tableId || !baseId) {
       setRecords([]);
       setTotal(0);
@@ -181,18 +216,25 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
     }
     let live = true;
     setRecLoading(true);
-    getJson(`/records?${qs({ base_id: baseId, table_id: tableId, q: qApplied, include_deleted: showDeleted, limit: PAGE, offset })}`)
+    getJson(`/records?${qs({
+      base_id: baseId, table_id: tableId, q: qApplied, include_deleted: showDeleted,
+      sort: sort?.fid, dir: sort?.dir, group_by: groupBy || undefined, limit: PAGE, offset,
+    })}`)
       .then((d) => {
         if (!live) return;
         setRecords(d.records || []);
         setTotal(d.total || 0);
+        setLinks(d.links || {});
+        setGroups(d.groups || []);
+        setTotals(d.totals || {});
+        setSummable(new Set(d.summable_field_ids || []));
       })
       .catch((e) => live && setErr(`Couldn't load records: ${e?.message || e}`))
       .finally(() => live && setRecLoading(false));
     return () => {
       live = false;
     };
-  }, [baseId, tableId, qApplied, showDeleted, offset]);
+  }, [baseId, tableId, qApplied, showDeleted, offset, sort, groupBy]);
 
   useEffect(() => {
     if (!drawer) {
@@ -367,6 +409,20 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
               <button type="submit" style={btn}>Search</button>
               {qApplied && <button type="button" style={btn} onClick={() => { setQ(""); setQApplied(""); setOffset(0); }}>Clear</button>}
               <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: C.mutedFg }}>
+                View
+                <select style={input} value={viewId} onChange={(e) => updatePrefs({ viewId: e.target.value })}>
+                  {views.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                  <option value="all">All fields</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: C.mutedFg }}>
+                Group by
+                <select style={input} value={groupBy} onChange={(e) => updatePrefs({ groupBy: e.target.value })}>
+                  <option value="">None</option>
+                  {table.fields.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+                </select>
+              </label>
+              <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: C.mutedFg }}>
                 <input type="checkbox" checked={showDeleted} onChange={(e) => { setShowDeleted(e.target.checked); setOffset(0); }} />
                 Include deleted
               </label>
@@ -374,43 +430,23 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
           )}
 
           {table && (
-            <div style={{ overflowX: "auto", border: `1px solid ${C.border}`, borderRadius: 8 }}>
-              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                <thead>
-                  <tr style={{ background: C.muted }}>
-                    {columns.map((f) => (
-                      <th key={f.id} style={{ textAlign: "left", padding: "8px 10px", fontWeight: 600, whiteSpace: "nowrap", borderBottom: `1px solid ${C.border}` }}>
-                        {f.name}
-                      </th>
-                    ))}
-                    <th style={{ textAlign: "left", padding: "8px 10px", fontWeight: 600, borderBottom: `1px solid ${C.border}`, whiteSpace: "nowrap" }}>Changed</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {records.map((r) => (
-                    <tr key={r.record_id}
-                      onClick={() => setDrawer({ base_id: baseId!, table_id: table.table_id, record_id: r.record_id })}
-                      style={{ cursor: "pointer", borderBottom: `1px solid ${C.border}`, opacity: r.deleted_at ? 0.55 : 1 }}
-                      onMouseEnter={(e) => (e.currentTarget.style.background = C.muted)}
-                      onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-                    >
-                      {columns.map((f, i) => (
-                        <td key={f.id} style={{ padding: "7px 10px", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: i === 0 ? 500 : 400 }}>
-                          {i === 0 && r.deleted_at && <span style={{ ...pill(STATUS.deleted), marginRight: 6 }}>deleted</span>}
-                          {cellText(r.fields?.[f.id]) || <span style={{ color: C.mutedFg }}>{i === 0 ? r.record_id : ""}</span>}
-                        </td>
-                      ))}
-                      <td style={{ padding: "7px 10px", color: C.mutedFg, whiteSpace: "nowrap" }} title={abs(r.last_changed_at)}>{rel(r.last_changed_at)}</td>
-                    </tr>
-                  ))}
-                  {!recLoading && records.length === 0 && (
-                    <tr><td colSpan={columns.length + 1} style={{ padding: 18, textAlign: "center", color: C.mutedFg }}>
-                      {qApplied ? "No records match." : "No records in this table."}
-                    </td></tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+            <RecordGrid
+              columns={columns}
+              records={records}
+              links={links}
+              groups={groups}
+              groupField={groupField}
+              totals={totals}
+              summable={summable}
+              sort={sort}
+              onSort={(fid) => {
+                setOffset(0);
+                setSort((cur) => (cur?.fid !== fid ? { fid, dir: "asc" } : cur.dir === "asc" ? { fid, dir: "desc" } : null));
+              }}
+              onOpen={(r) => setDrawer({ base_id: baseId!, table_id: table.table_id, record_id: r.record_id })}
+              loading={recLoading}
+              emptyText={qApplied ? "No records match." : "No records in this table."}
+            />
           )}
           {table && total > PAGE && (
             <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, color: C.mutedFg }}>
@@ -420,7 +456,10 @@ export default function AirtableBackupApp(_: CustomWidgetProps) {
             </div>
           )}
           {table && table.fields.length > columns.length && (
-            <div style={{ fontSize: 11, color: C.mutedFg }}>Showing {columns.length} of {table.fields.length} fields. Open a record for all of them.</div>
+            <div style={{ fontSize: 11, color: C.mutedFg }}>
+              This view shows {columns.length} of {table.fields.length} fields. Pick "All fields" or open a record to see every field.
+              Airtable doesn't share a view's filters or sorting through its API, so every record is listed.
+            </div>
           )}
         </div>
       </div>
@@ -464,7 +503,8 @@ function RecordDrawer({ detail, onClose, busy, onDownload }: {
   onDownload: (key: string, path: string, name: string) => void;
 }) {
   const fields: Field[] = detail?.table?.fields || [];
-  const names = useMemo(() => Object.fromEntries(fields.map((f) => [f.id, f.name])), [fields]);
+  const byId = useMemo(() => new Map(fields.map((f) => [f.id, f])), [fields]);
+  const links: Record<string, string> = detail?.links || {};
   const rec = detail?.record;
 
   return (
@@ -496,11 +536,11 @@ function RecordDrawer({ detail, onClose, busy, onDownload }: {
                 return (
                   <div key={f.id} style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10, padding: "6px 0", borderBottom: `1px solid ${C.border}` }}>
                     <div style={{ color: C.mutedFg, fontSize: 12 }} title={`${f.type} · ${f.id}`}>{f.name}</div>
-                    <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 13 }}>{cellText(v)}</div>
+                    <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 13 }}>{formatCell(v, f, links)}</div>
                   </div>
                 );
               })}
-              {Object.keys(rec.fields || {}).filter((k) => !names[k]).map((k) => (
+              {Object.keys(rec.fields || {}).filter((k) => !byId.has(k)).map((k) => (
                 <div key={k} style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10, padding: "6px 0", borderBottom: `1px solid ${C.border}` }}>
                   <div style={{ color: C.mutedFg, fontSize: 12 }} title="Field no longer in the table schema">{k} (removed)</div>
                   <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{cellText(rec.fields[k])}</div>
@@ -540,7 +580,8 @@ function RecordDrawer({ detail, onClose, busy, onDownload }: {
                     <div style={{ marginTop: 4, display: "flex", flexDirection: "column", gap: 2 }}>
                       {Object.entries(c.previous_fields).map(([fid, v]) => (
                         <div key={fid} style={{ color: C.mutedFg, wordBreak: "break-word" }}>
-                          <b style={{ color: C.fg, fontWeight: 500 }}>{names[fid] || fid}</b> was: {cellText(v) || <i>empty</i>}
+                          <b style={{ color: C.fg, fontWeight: 500 }}>{byId.get(fid)?.name || fid}</b> was:{" "}
+                          {(byId.has(fid) ? formatCell(v, byId.get(fid)!, links) : cellText(v)) || <i>empty</i>}
                         </div>
                       ))}
                     </div>
