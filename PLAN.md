@@ -60,8 +60,8 @@ View filters/sorts/grouping are NOT exposed by the API.
 
 ### v0.1.2 — Fix: duplicated bases collide (tables/records keyed without base)
 
-**Ticket.** Operator's Overview shows **"Joe — 0 tables · 29 records"**, which is impossible
-unless Joe's tables were reassigned. Cause: Airtable now keeps the **same table IDs**
+**Ticket.** Operator's Overview shows **"<one collaborator> — 0 tables · 29 records"**, which is impossible
+unless that collaborator's tables were reassigned. Cause: Airtable now keeps the **same table IDs**
 when a base is duplicated (staff-confirmed:
 community.airtable.com/other-questions-13/duplicate-base-doesn-t-change-the-table-id-anymore-20664);
 record IDs change. v0.1.x keys `atb_tables` by `table_id` and `atb_records` by
@@ -85,7 +85,7 @@ Attachment and comment IDs may also repeat across duplicates (unverified) → sc
 
 **Test plan.**
 - [ ] Harness: duplicate base keeps its own tables/records; second sync records 0 changes
-- [ ] On NousViz after Update: Joe and John each list their own tables; record counts match Airtable
+- [ ] On NousViz after Update: each collaborator lists their own tables; record counts match Airtable
 - [ ] Re-run sync: Changes (7d) does not grow when nothing changed in Airtable
 - [ ] smoke-test + preflight pass; tag `v0.1.2` on origin
 
